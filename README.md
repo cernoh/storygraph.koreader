@@ -43,17 +43,19 @@ Credentials stored in plugin config file (plaintext). Configure via popup window
 ```bash
 nix develop       # enter dev shell
 dev               # launch KOReader with plugin loaded
-run-tests         # run test suite (unit, integration, or all)
+run-tests         # run test suite (unit, integration, e2e, or all)
+run-tests e2e     # launch real KOReader app and run end-to-end tests
 check-lint        # run luacheck
 check-types       # run lua-language-server diagnostics
 ```
 
 ### Test suite
 
-86 tests covering unit and integration scenarios:
+169 tests covering unit, integration, and real-application scenarios:
 
-- **Unit tests** — mocked KOReader dependencies, fast isolated tests
-- **Integration tests** — real KOReader modules, validates plugin flow and queue persistence
+- **Unit tests** (147) — real plugin modules with KOReader shims; wire-level HTTP tests cover login/CSRF/cookies, ISBN search parsing, HTTP retries, sync state transitions, queue migration/deduplication, and the real `main.lua` plugin methods/dialog callbacks
+- **Integration tests** (20) — real KOReader modules (`datastorage`, `luasettings`, `logger`) loaded from `KOREADER_PATH` with real file persistence under an isolated `KO_HOME`
+- **E2E tests** (2) — launch the actual KOReader application under Xvfb with the plugin installed and HttpInspector enabled, pointed at a local fake StoryGraph server; verifies real document metadata, login, ISBN resolution, status/progress uploads, 95% finish threshold, restart persistence, stays-read behavior, credentials dialog, and login-status UI
 - **HttpInspector** — visual test harness in `web/index.html` for API debugging
 
 ### CI

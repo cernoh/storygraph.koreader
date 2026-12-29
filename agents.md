@@ -25,7 +25,9 @@ KOReader Lua plugin syncing reading progress/status to StoryGraph via reverse-en
 
 ## Conventions
 
-Follow KOReader plugin patterns (see hardcover.koplugin). No abstractions. Credentials in plaintext config. Errors: silent fail + log, popup only for critical failures. No unit tests (device-dependent).
+Follow KOReader plugin patterns (see hardcover.koplugin). No abstractions. Credentials in plaintext config. Errors: silent fail + log, popup only for critical failures.
+
+Tests live in `spec/` (`run-tests unit`, `run-tests integration`, `run-tests e2e`, or `run-tests all`). E2E tests launch the real KOReader app under Xvfb against a local fake StoryGraph server via HttpInspector. `KOReader` documents expose EPUB ISBNs through `props.identifiers` (for example `ISBN:978...`), not `props.isbn`.
 
 ## Gotchas
 

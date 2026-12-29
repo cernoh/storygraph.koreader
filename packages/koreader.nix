@@ -10,6 +10,7 @@
 , luajit
 , sdcv
 , SDL2
+, sdl3
 , plugins ? [] }:
 let
   srcUrl = version: if stdenv.isAarch64 then
@@ -79,7 +80,7 @@ stdenv.mkDerivation rec {
     find ${src_repo}/resources/fonts -type d -execdir cp -r '{}' ${koreaderFolder}/fonts \;
     find $out -xtype l -print -delete
     wrapProgram $out/bin/koreader --prefix LD_LIBRARY_PATH : ${
-      lib.makeLibraryPath [ gtk3-x11 SDL2 glib openssl_1_1 stdenv.cc.cc ]
+      lib.makeLibraryPath [ gtk3-x11 SDL2 sdl3 glib openssl_1_1 stdenv.cc.cc ]
     }
     ${installPlugins}
     runHook postInstall

@@ -62,6 +62,26 @@ describe("Api pure helpers", function()
             local token = Api._extractCsrfToken(html)
             assert.are.equal("token456", token)
         end)
+
+        it("supports content before name and single quotes", function()
+            local html = [[
+                <meta content='single-token' name='csrf-token' />
+            ]]
+            assert.are.equal("single-token", Api._extractCsrfToken(html))
+        end)
+
+        it("supports multi-line meta tags", function()
+            local html = [[
+                <meta
+                    name="csrf-token"
+                    content="multiline-token">
+            ]]
+            assert.are.equal("multiline-token", Api._extractCsrfToken(html))
+        end)
+
+        it("returns nil for nil input", function()
+            assert.is_nil(Api._extractCsrfToken(nil))
+        end)
     end)
 
     describe("_parseCookies", function()
@@ -73,15 +93,30 @@ describe("Api pure helpers", function()
             assert.are.equal("abc123", cookies["_storygraph_session"])
         end)
 
-        it("parses multiple cookies", function()
+        it("parses multiple cookies joined with commas but not Expires commas", function()
             local headers = {
-                ["set-cookie"] = "_storygraph_session=abc123; path=/",
-                ["set-cookie"] = "remember_user_token=xyz789; path=/",
+                ["set-cookie"] = "_storygraph_session=abc123; path=/; HttpOnly, "
+                    .. "remember_user_token=xyz789; path=/; Expires=Wed, 21 Oct 2037 07:28:00 GMT",
             }
             local cookies = Api._parseCookies(headers)
-            -- Note: Lua tables can't have duplicate keys, so only last one wins
-            -- This test documents the limitation
-            assert.truthy(cookies["remember_user_token"] or cookies["_storygraph_session"])
+            assert.are.equal("abc123", cookies["_storygraph_session"])
+            assert.are.equal("xyz789", cookies["remember_user_token"])
+        end)
+
+        it("parses cookies with equals signs in their values", function()
+            local headers = {
+                ["set-cookie"] = "remember_user_token=abc=def==; path=/",
+            }
+            local cookies = Api._parseCookies(headers)
+            assert.are.equal("abc=def==", cookies["remember_user_token"])
+        end)
+
+        it("is case-insensitive on the header name", function()
+            local headers = {
+                ["Set-Cookie"] = "_storygraph_session=abc123; path=/",
+            }
+            local cookies = Api._parseCookies(headers)
+            assert.are.equal("abc123", cookies["_storygraph_session"])
         end)
 
         it("returns empty table for no cookies", function()
@@ -169,6 +204,40 @@ describe("Api pure helpers", function()
             local state = Api._extractBookState(html)
             assert.are.equal(100, state.percentage)
         end)
+
+        it("parses data-read-status and last_reached_percent fallback", function()
+            local html = [[
+                <div data-read-status="read"></div>
+                <input name="read_status[last_reached_percent]" value="87" />
+            ]]
+            local state = Api._extractBookState(html)
+            assert.are.equal(true, state.registered)
+            assert.are.equal("read", state.status)
+            assert.are.equal(87, state.percentage)
+        end)
+
+        it("parses form status input and progress tracker marker", function()
+            local html = [[
+                <input name="read_status[status]" type="hidden" value="currently-reading" />
+                <div class="progress-tracker-pane"></div>
+            ]]
+            local state = Api._extractBookState(html)
+            assert.are.equal(true, state.registered)
+            assert.are.equal("currently-reading", state.status)
+            assert.is_nil(state.percentage)
+        end)
+
+        it("ignores unknown status values and treats page as unregistered", function()
+            local html = '<div data-current-status="not-a-status"></div>'
+            local state = Api._extractBookState(html)
+            assert.are.equal(false, state.registered)
+            assert.is_nil(state.status)
+        end)
+
+        it("returns nil for empty page content", function()
+            assert.is_nil(Api._extractBookState(""))
+            assert.is_nil(Api._extractBookState(nil))
+        end)
     end)
 
     describe("_extractLoginState", function()
@@ -185,6 +254,55 @@ describe("Api pure helpers", function()
         it("returns nil for unknown page shape", function()
             local html = "<html><body><h1>StoryGraph</h1></body></html>"
             assert.is_nil(Api._extractLoginState(html))
+        end)
+
+        it("recognizes Log out and Log in variants", function()
+            assert.is_true(Api._extractLoginState("<button>Log out</button>"))
+            assert.is_false(Api._extractLoginState("<button>Log in</button>"))
+        end)
+
+        it("returns nil for empty or nil content", function()
+            assert.is_nil(Api._extractLoginState(""))
+            assert.is_nil(Api._extractLoginState(nil))
+        end)
+    end)
+
+    describe("_extractSearchResults", function()
+        it("parses multi-line search result markup", function()
+            local html = [[
+                <a class="list-option book-list-option"
+                   id="search_result_book_8e4dc319-7f90-41c0-bfa6-030a1c969026"
+                   href="/books/8e4dc319-7f90-41c0-bfa6-030a1c969026">
+                  <h1 class="sr-only">Dune &amp; Messiah by Frank Herbert</h1>
+                  <div>cover</div>
+                </a>
+                <a href="/books/11111111-2222-4333-8444-555555555555">
+                  <h1>Another Edition by Someone Else</h1>
+                </a>
+            ]]
+            local books = Api._extractSearchResults(html)
+            assert.are.equal(2, #books)
+            assert.are.equal("8e4dc319-7f90-41c0-bfa6-030a1c969026", books[1].uuid)
+            assert.are.equal("Dune & Messiah", books[1].title)
+            assert.are.equal("Frank Herbert", books[1].author)
+            assert.are.equal("11111111-2222-4333-8444-555555555555", books[2].uuid)
+        end)
+
+        it("deduplicates repeated UUIDs and ignores links without h1", function()
+            local html = [[
+                <a href="/books/abcdef01-2345-4678-9abc-def012345678">no title here</a>
+                <a href="/books/abcdef01-2345-4678-9abc-def012345678"><h1>Book by Author</h1></a>
+                <a href="/books/abcdef01-2345-4678-9abc-def012345678"><h1>Book by Author</h1></a>
+            ]]
+            local books = Api._extractSearchResults(html)
+            assert.are.equal(1, #books)
+            assert.are.equal("abcdef01-2345-4678-9abc-def012345678", books[1].uuid)
+        end)
+
+        it("returns empty list for no matches or empty input", function()
+            assert.are.same({}, Api._extractSearchResults("<html></html>"))
+            assert.are.same({}, Api._extractSearchResults(""))
+            assert.are.same({}, Api._extractSearchResults(nil))
         end)
     end)
 end)

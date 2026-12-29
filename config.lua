@@ -3,7 +3,6 @@
 
 local DataStorage = require("datastorage")
 local LuaSettings = require("luasettings")
-local logger = require("logger")
 
 local Config = {}
 

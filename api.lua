@@ -9,7 +9,12 @@ local logger = require("logger")
 
 local Api = {}
 
-local BASE_URL = "https://app.thestorygraph.com"
+local DEFAULT_BASE_URL = "https://app.thestorygraph.com"
+
+local function getBaseUrl()
+    return (os.getenv("STORYGRAPH_BASE_URL") or DEFAULT_BASE_URL):gsub("/+$", "")
+end
+
 local KNOWN_STATUSES = {
     ["currently-reading"] = true,
     ["read"] = true,
@@ -32,20 +37,67 @@ end
 
 -- Helper: Extract CSRF token from HTML
 local function extractCsrfToken(html)
-    local token = html:match('<meta name="csrf%-token" content="([^"]+)"')
-    return token
+    if not html then
+        return nil
+    end
+    for tag in html:gmatch("<meta[^>]+>") do
+        if tag:find('name="csrf-token"', 1, true)
+            or tag:find("name='csrf-token'", 1, true) then
+            local token = tag:match('content="([^"]+)"') or tag:match("content='([^']+)'")
+            if token then
+                return token
+            end
+        end
+    end
+    return nil
 end
 
 -- Helper: Parse cookies from Set-Cookie headers
 local function parseCookies(response_headers)
     local cookies = {}
+    local function parseSetCookieHeader(value)
+        if type(value) == "table" then
+            for _, item in ipairs(value) do
+                parseSetCookieHeader(item)
+            end
+            return
+        end
+        if type(value) ~= "string" then
+            return
+        end
+        -- LuaSocket concatenates repeated headers with ", ". Do not split on
+        -- commas inside Expires dates; only split when a new cookie starts.
+        local start = 1
+        while start <= #value do
+            local delim
+            local pos = start
+            while true do
+                local comma = value:find(",", pos, true)
+                if not comma then
+                    break
+                end
+                local next_name = value:sub(comma + 1):match("^%s*([%w_%-%.]+)=")
+                if next_name then
+                    delim = comma
+                    break
+                end
+                pos = comma + 1
+            end
+            local chunk = value:sub(start, (delim and delim - 1) or #value)
+            local name, cookie_value = chunk:match("^%s*([^=;,%s]+)=([^;,]*)")
+            if name and cookie_value then
+                cookies[name] = cookie_value
+            end
+            if not delim then
+                break
+            end
+            start = delim + 1
+        end
+    end
     if response_headers then
         for k, v in pairs(response_headers) do
             if k:lower() == "set-cookie" then
-                local name, value = v:match("^([^=]+)=([^;]+)")
-                if name and value then
-                    cookies[name] = value
-                end
+                parseSetCookieHeader(v)
             end
         end
     end
@@ -135,6 +187,55 @@ local function extractLoginState(html)
     return nil
 end
 
+-- Helper: Decode common HTML entities in search result text
+local function decodeHtmlEntities(text)
+    if not text then
+        return text
+    end
+    text = text:gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&quot;", '"')
+    text = text:gsub("&#39;", "'"):gsub("&apos;", "'"):gsub("&amp;", "&")
+    return text
+end
+
+-- Helper: Parse StoryGraph search results from HTML
+local function extractSearchResults(html)
+    local books = {}
+    local seen = {}
+    if not html or html == "" then
+        return books
+    end
+    local pos = 1
+    while true do
+        local open_start, open_end, uuid = html:find('<a[^>]-href="/books/([%x%-]+)"[^>]->', pos)
+        if not open_start then
+            break
+        end
+        local close_start, close_end = html:find("</a>", open_end + 1, true)
+        if not close_start then
+            break
+        end
+        if not seen[uuid] then
+            local anchor = html:sub(open_end + 1, close_start - 1)
+            local h1 = anchor:match("<h1[^>]->(.-)</h1>")
+            if h1 then
+                h1 = h1:gsub("<[^>]->", "")
+                h1 = decodeHtmlEntities(h1)
+                local title, author = h1:match("^%s*(.-)%s+by%s+(.-)%s*$")
+                if title and author and title ~= "" and author ~= "" then
+                    seen[uuid] = true
+                    table.insert(books, {
+                        uuid = uuid,
+                        title = title,
+                        author = author,
+                    })
+                end
+            end
+        end
+        pos = close_end + 1
+    end
+    return books
+end
+
 -- Helper: Format HTTP failure, surfacing Cloudflare-specific codes
 local function formatHttpError(action, code, body, response_headers)
     local cf_error, cf_ray
@@ -174,7 +275,8 @@ local function httpGet(url, cookies)
         ["User-Agent"] = "KOReader/StoryGraph Plugin",
     }
 
-    local res, code, response_headers = https.request{
+    local client = url:match("^http://") and http or https
+    local _, code, response_headers = client.request{
         url = url,
         headers = headers,
         sink = ltn12.sink.table(response_body),
@@ -186,13 +288,14 @@ end
 -- Helper: HTTP POST request
 local function httpPost(url, body, cookies, csrf_token)
     local response_body = {}
+    local base_url = getBaseUrl()
     local headers = {
         ["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8",
         ["Content-Length"] = #body,
         ["Cookie"] = buildCookieHeader(cookies or {}),
         ["User-Agent"] = "KOReader/StoryGraph Plugin",
-        ["Origin"] = BASE_URL,
-        ["Referer"] = BASE_URL,
+        ["Origin"] = base_url,
+        ["Referer"] = base_url,
     }
 
     if csrf_token then
@@ -200,7 +303,8 @@ local function httpPost(url, body, cookies, csrf_token)
         headers["x-requested-with"] = "XMLHttpRequest"
     end
 
-    local res, code, response_headers = https.request{
+    local client = url:match("^http://") and http or https
+    local _, code, response_headers = client.request{
         url = url,
         method = "POST",
         headers = headers,
@@ -214,12 +318,14 @@ end
 -- Login to StoryGraph
 function Api.login()
     local creds = Config.getCredentials()
-    if not creds.email or not creds.password then
+    if not creds.email or creds.email == "" or not creds.password or creds.password == "" then
         return false, "No credentials configured"
     end
 
+    local base_url = getBaseUrl()
+
     -- Step 1: GET login page to get initial CSRF token
-    local html, code, headers = httpGet(BASE_URL .. "/users/sign_in")
+    local html, code, headers = httpGet(base_url .. "/users/sign_in")
     if not html or code ~= 200 then
         return false, formatHttpError("Login page load", code, html, headers)
     end
@@ -237,7 +343,7 @@ function Api.login()
         urlencode(creds.password)
     )
 
-    local response, status, post_headers = httpPost(BASE_URL .. "/users/sign_in", body, {})
+    local response, status, post_headers = httpPost(base_url .. "/users/sign_in", body, {})
 
     if status ~= 303 and status ~= 200 then
         return false, formatHttpError("Login", status, response, post_headers)
@@ -252,7 +358,7 @@ function Api.login()
     Config.setSessionCookies(cookies)
 
     -- Step 4: Follow redirect to get new CSRF token
-    local home_html, home_code = httpGet(BASE_URL .. "/", cookies)
+    local home_html, home_code = httpGet(base_url .. "/", cookies)
     if home_html and home_code == 200 then
         local new_csrf = extractCsrfToken(home_html)
         if new_csrf then
@@ -264,29 +370,43 @@ function Api.login()
     return true
 end
 
--- Search for book by ISBN
-function Api.searchByISBN(isbn)
+-- Log in first when no session exists, or re-login after session expiry
+local function fetchWithAuth(url, action)
     local cookies = Config.getSessionCookies()
-    local url = BASE_URL .. "/search?search_term=" .. urlencode(isbn) .. "&button="
-
-    local html, code, headers = httpGet(url, cookies)
-    if not html or code ~= 200 then
-        return nil, formatHttpError("Search", code, html, headers)
+    if not cookies["_storygraph_session"] then
+        local ok, err = Api.login()
+        if not ok then
+            return nil, err
+        end
+        cookies = Config.getSessionCookies()
     end
 
-    -- Extract book UUIDs from search results
-    local books = {}
-    for uuid, title_info in html:gmatch('href="/books/([a-f0-9%-]+)"[^>]*>.-<h1[^>]*>(.-)</h1>') do
-        local title, author = title_info:match("^(.-) by (.+)$")
-        if title and author then
-            table.insert(books, {
-                uuid = uuid,
-                title = title,
-                author = author,
-            })
+    local html, code, headers = httpGet(url, cookies)
+    if code == 401 or code == 403 then
+        local ok, err = Api.login()
+        if ok then
+            cookies = Config.getSessionCookies()
+            html, code, headers = httpGet(url, cookies)
+        else
+            logger.warn("StoryGraph: Re-login failed: " .. tostring(err))
         end
     end
 
+    if not html or code ~= 200 then
+        return nil, formatHttpError(action, code, html, headers)
+    end
+    return html
+end
+
+-- Search for book by ISBN
+function Api.searchByISBN(isbn)
+    local url = getBaseUrl() .. "/search?search_term=" .. urlencode(isbn) .. "&button="
+    local html, err = fetchWithAuth(url, "Search")
+    if not html then
+        return nil, err
+    end
+
+    local books = extractSearchResults(html)
     if #books == 0 then
         return nil, "No books found for ISBN"
     end
@@ -294,20 +414,39 @@ function Api.searchByISBN(isbn)
     return books
 end
 
--- Update reading status
-function Api.updateStatus(book_id, status)
+local function postAuthenticated(url, make_body, action)
     local cookies = Config.getSessionCookies()
     local csrf_token = Config.getCsrfToken()
+    local response, code, headers = httpPost(url, make_body(csrf_token), cookies, csrf_token)
 
-    local url = string.format("%s/update-status.js?book_id=%s&status=%s",
-        BASE_URL, book_id, urlencode(status))
-
-    local body = "authenticity_token=" .. urlencode(csrf_token)
-
-    local response, code, headers = httpPost(url, body, cookies, csrf_token)
+    if code == 401 or code == 403 then
+        local ok, err = Api.login()
+        if ok then
+            cookies = Config.getSessionCookies()
+            csrf_token = Config.getCsrfToken()
+            response, code, headers = httpPost(url, make_body(csrf_token), cookies, csrf_token)
+        else
+            logger.warn("StoryGraph: Re-login failed: " .. tostring(err))
+        end
+    end
 
     if code ~= 200 then
-        return false, formatHttpError("Status update", code, response, headers)
+        return false, formatHttpError(action, code, response, headers)
+    end
+    return true
+end
+
+-- Update reading status
+function Api.updateStatus(book_id, status)
+    local url = string.format("%s/update-status.js?book_id=%s&status=%s",
+        getBaseUrl(), book_id, urlencode(status))
+
+    local ok, err = postAuthenticated(url, function(csrf_token)
+        return "authenticity_token=" .. urlencode(csrf_token)
+    end, "Status update")
+
+    if not ok then
+        return false, err
     end
 
     logger.info("StoryGraph: Updated status to " .. status)
@@ -316,21 +455,21 @@ end
 
 -- Update reading progress
 function Api.updateProgress(book_id, percentage, page_count, last_percentage)
-    local cookies = Config.getSessionCookies()
-    local csrf_token = Config.getCsrfToken()
+    local url = getBaseUrl() .. "/update-progress"
 
-    local body = string.format(
-        "read_status[progress_number]=%d&read_status[progress_type]=percentage&read_status[book_num_of_pages]=%d&read_status[last_reached_percent]=%d&book_id=%s&on_book_page=true&commit=Save",
-        percentage,
-        page_count,
-        last_percentage or 0,
-        book_id
-    )
+    local ok, err = postAuthenticated(url, function(csrf_token)
+        return string.format(
+            "read_status[progress_number]=%d&read_status[progress_type]=percentage&read_status[book_num_of_pages]=%d&read_status[last_reached_percent]=%d&book_id=%s&on_book_page=true&commit=Save&authenticity_token=%s",
+            percentage,
+            page_count,
+            last_percentage or 0,
+            book_id,
+            urlencode(csrf_token)
+        )
+    end, "Progress update")
 
-    local response, code, headers = httpPost(BASE_URL .. "/update-progress", body, cookies, csrf_token)
-
-    if code ~= 200 then
-        return false, formatHttpError("Progress update", code, response, headers)
+    if not ok then
+        return false, err
     end
 
     logger.info("StoryGraph: Updated progress to " .. percentage .. "%")
@@ -355,7 +494,7 @@ function Api.getLoginStatus()
         }
     end
 
-    local html, code, headers = httpGet(BASE_URL .. "/", cookies)
+    local html, code, headers = httpGet(getBaseUrl() .. "/", cookies)
     if code == 401 or code == 403 then
         return {
             configured = true,
@@ -390,7 +529,7 @@ function Api.getBookState(book_id)
         cookies = Config.getSessionCookies()
     end
 
-    local url = BASE_URL .. "/books/" .. urlencode(book_id)
+    local url = getBaseUrl() .. "/books/" .. urlencode(book_id)
     local html, code, headers = httpGet(url, cookies)
 
     if code == 401 or code == 403 then
@@ -417,5 +556,6 @@ Api._buildCookieHeader = buildCookieHeader
 Api._formatHttpError = formatHttpError
 Api._extractBookState = extractBookState
 Api._extractLoginState = extractLoginState
+Api._extractSearchResults = extractSearchResults
 
 return Api

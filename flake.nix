@@ -14,7 +14,15 @@
           config.permittedInsecurePackages = [ "openssl-1.1.1w" ];
         };
 
-        koreader = pkgs.callPackage ./packages/koreader.nix { };
+        # OpenSSL 1.1.1w's AF_ALG test fails on newer kernels; its tests are
+        # not meaningful for a runtime dependency bundled by KOReader.
+        openssl_1_1 = pkgs.openssl_1_1.overrideAttrs (_: {
+          doCheck = false;
+        });
+
+        koreader = pkgs.callPackage ./packages/koreader.nix {
+          inherit openssl_1_1;
+        };
 
         koreaderFrontendPath = "${koreader}/lib/koreader/frontend";
 
@@ -82,6 +90,14 @@
             ${pkgs.luajitPackages.busted}/bin/busted --lua=luajit spec/integration/
             echo ""
           fi
+          if [ "$MODE" = "e2e" ] || [ "$MODE" = "all" ]; then
+            echo "=== E2E tests (real KOReader app) ==="
+            export REPO_ROOT
+            export KOREADER_BIN="${koreader}/bin/koreader"
+            export XVFB_RUN="${pkgs.xvfb-run}/bin/xvfb-run"
+            ${pkgs.nodejs}/bin/node spec/e2e/run.mjs
+            echo ""
+          fi
           echo "==> All tests passed."
         '';
       in {
@@ -95,7 +111,9 @@
             luajit
             luajitPackages.busted
             luajitPackages.luacheck
+            nodejs
             python3
+            xvfb-run
             storygraphDev
             storygraphCheckLint
             storygraphCheckTypes
@@ -136,7 +154,7 @@
             echo "  dev          — launch KOReader with the plugin loaded"
             echo "  check-lint   — run luacheck on *.lua"
             echo "  check-types  — run lua-language-server diagnostics"
-            echo "  run-tests    — run test suite (unit, integration, or all)"
+            echo "  run-tests    — run test suite (unit, integration, e2e, or all)"
             echo ""
             echo "Visual tests:"
             echo "  1. Run 'dev' to start KOReader with the plugin"

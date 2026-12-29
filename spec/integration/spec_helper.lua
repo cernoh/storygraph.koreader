@@ -3,7 +3,6 @@
 -- KO_HOME and KOREADER_PATH must be set by the test runner before busted starts
 
 local spec_dir = debug.getinfo(1, "S").source:match("@(.+)/spec_helper%.lua$") or "."
-local project_dir = spec_dir .. "/../.."
 
 -- KO_HOME must be set externally (by run-tests script or nix shell)
 local test_home = os.getenv("KO_HOME")
@@ -19,6 +18,20 @@ end
 
 local koreader_lib = koreader_path .. "/lib/koreader"
 
+-- Add KOReader C library paths
+-- Same: requires use "libs/..." prefix, so ? must match from koreader_lib root
+package.cpath = koreader_lib .. "/?.so;"
+    .. koreader_lib .. "/?.dll;"
+    .. koreader_lib .. "/common/?.so;"
+    .. package.cpath
+
+local lfs = require("libs/libkoreader-lfs")
+local cwd = lfs.currentdir()
+if spec_dir:sub(1, 1) ~= "/" then
+    spec_dir = cwd .. "/" .. spec_dir
+end
+local project_dir = spec_dir .. "/../.."
+
 -- Add KOReader Lua paths to package.path
 -- KOReader requires modules like "libs/libkoreader-lfs" so paths must resolve from koreader_lib root
 package.path = project_dir .. "/?.lua;"
@@ -28,11 +41,27 @@ package.path = project_dir .. "/?.lua;"
     .. koreader_lib .. "/common/?.lua;"
     .. package.path
 
--- Add KOReader C library paths
--- Same: requires use "libs/..." prefix, so ? must match from koreader_lib root
-package.cpath = koreader_lib .. "/?.so;"
-    .. koreader_lib .. "/?.dll;"
-    .. package.cpath
+-- KOReader modules expect to run from its install directory (ffi.loadlib looks
+-- for ./libs/*.so) and need ffi.load/ffi.loadlib installed via setupkoenv.
+lfs.chdir(koreader_lib)
+require("ffi/loadlib")
+
+-- Busted loads the unit helper first when run from the repo root. Remove its
+-- in-memory datastorage/luasettings/UI preloads so integration tests exercise
+-- the real KOReader modules from KOREADER_PATH.
+for _, name in ipairs({
+    "datastorage",
+    "luasettings",
+    "logger",
+    "ui/widget/infomessage",
+    "ui/widget/multiinputdialog",
+    "ui/widget/inputdialog",
+    "ui/uimanager",
+    "ui/widget/container/widgetcontainer",
+}) do
+    package.preload[name] = nil
+    package.loaded[name] = nil
+end
 
 -- Mock socket modules (no real HTTP in integration tests)
 package.preload["socket.http"] = function()
@@ -79,6 +108,7 @@ end
 -- Full reset: wipe files AND reload modules
 local function reset_environment()
     os.execute("rm -rf " .. test_home .. "/*")
+    os.execute("mkdir -p " .. test_home .. "/settings")
     reset_modules()
 end
 

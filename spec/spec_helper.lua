@@ -81,41 +81,87 @@ package.preload["logger"] = function()
 end
 
 -- Mock KOReader UI modules
+local function mock_widget()
+    local Widget = {}
+    Widget.__index = Widget
+    function Widget:extend(subclass)
+        subclass = subclass or {}
+        setmetatable(subclass, self)
+        self.__index = self
+        return subclass
+    end
+    function Widget:new(o)
+        o = self:extend(o or {})
+        if o.init then
+            o:init()
+        end
+        return o
+    end
+    return Widget
+end
+
+local InfoMessage = mock_widget()
 package.preload["ui/widget/infomessage"] = function()
-    return { extend = function(_, t) return t or {} end }
+    return InfoMessage
 end
 
+local MultiInputDialog = mock_widget()
+function MultiInputDialog:getFields()
+    local fields = {}
+    for i, field in ipairs(self.fields or {}) do
+        fields[i] = field.text or ""
+    end
+    return fields
+end
+function MultiInputDialog:onShowKeyboard()
+    self.keyboard_shown = true
+end
+package.preload["ui/widget/multiinputdialog"] = function()
+    return MultiInputDialog
+end
+
+local InputDialog = mock_widget()
 package.preload["ui/widget/inputdialog"] = function()
-    return { extend = function(_, t) return t or {} end }
+    return InputDialog
 end
 
+local UIManager = mock_widget()
+UIManager.shown = {}
+function UIManager:show(widget)
+    table.insert(self.shown, widget)
+end
+function UIManager:close(widget)
+    for i = #self.shown, 1, -1 do
+        if self.shown[i] == widget then
+            table.remove(self.shown, i)
+            return
+        end
+    end
+end
+function UIManager:scheduleIn() end
+function UIManager:nextTick(fn)
+    if fn then
+        fn()
+    end
+end
 package.preload["ui/uimanager"] = function()
-    return {
-        show = function() end,
-        close = function() end,
-        scheduleIn = function() end,
-    }
+    return UIManager
 end
 
 package.preload["ui/widget/container/widgetcontainer"] = function()
-    return {
-        extend = function(_, t)
-            local obj = t or {}
-            obj.init = obj.init or function() end
-            function obj:new(o)
-                o = o or {}
-                setmetatable(o, self)
-                self.__index = self
-                return o
-            end
-            return obj
-        end,
-    }
+    return mock_widget()
 end
 
--- Mock socket modules (loaded by api.lua but never called in unit tests)
+-- Mock socket modules, mutable so tests can inject request/response fixtures
+local function default_request()
+    return nil, nil, nil
+end
+
+local http_stub = { request = default_request }
+local https_stub = { request = default_request }
+
 package.preload["socket.http"] = function()
-    return { request = function() return nil, nil, nil end }
+    return http_stub
 end
 
 package.preload["ltn12"] = function()
@@ -144,7 +190,7 @@ package.preload["ltn12"] = function()
 end
 
 package.preload["ssl.https"] = function()
-    return { request = function() return nil, nil, nil end }
+    return https_stub
 end
 
 -- Reset helper: clears module cache and settings between tests
@@ -152,6 +198,9 @@ local function reset_modules()
     package.loaded["config"] = nil
     package.loaded["sync"] = nil
     package.loaded["api"] = nil
+    package.loaded["main"] = nil
+    package.preload["api"] = nil
+    package.preload["sync"] = nil
     local luasettings = require("luasettings")
     local settings = luasettings.open()
     if settings._store then
@@ -159,10 +208,17 @@ local function reset_modules()
             settings._store[k] = nil
         end
     end
+    for i = #UIManager.shown, 1, -1 do
+        UIManager.shown[i] = nil
+    end
+    http_stub.request = default_request
+    https_stub.request = default_request
 end
 
 return {
     reset = reset_modules,
     reset_config = reset_modules,
     settings_dir = mock_settings_dir,
+    http = http_stub,
+    https = https_stub,
 }

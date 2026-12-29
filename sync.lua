@@ -26,8 +26,13 @@ local function saveQueue(queue)
     queue_settings:flush()
 end
 
+local function mappedBookId(book_id)
+    return Config.getBookMapping(book_id) or book_id
+end
+
 -- Add action to queue
 function Sync.queueAction(book_id, action_type, data)
+    book_id = mappedBookId(book_id)
     local queue = getQueue()
 
     -- Deduplicate: replace existing action of same type for same book
@@ -51,7 +56,7 @@ end
 
 -- Check if action should be skipped (state unchanged)
 function Sync.shouldSkip(book_id, action_type, new_data)
-    local last_sync = Config.getLastSyncState(book_id)
+    local last_sync = Config.getLastSyncState(mappedBookId(book_id))
     if not last_sync then
         return false
     end
@@ -75,6 +80,30 @@ function Sync.processQueue()
         return true
     end
 
+    -- Collapse queued actions after resolving any local ID mappings
+    local normalized = {}
+    local normalized_index = {}
+    local queue_changed = false
+    for _, item in ipairs(queue) do
+        local old_id = item.book_id
+        item.book_id = mappedBookId(item.book_id)
+        if item.book_id ~= old_id then
+            queue_changed = true
+        end
+        local key = item.book_id .. "\0" .. tostring(item.action_type)
+        if normalized_index[key] then
+            normalized[normalized_index[key]].data = item.data
+            queue_changed = true
+        else
+            table.insert(normalized, item)
+            normalized_index[key] = #normalized
+        end
+    end
+    if queue_changed then
+        saveQueue(normalized)
+    end
+    queue = normalized
+
     logger.info("StoryGraph: Processing queue with " .. #queue .. " actions")
 
     -- Ensure we're logged in
@@ -97,7 +126,9 @@ function Sync.processQueue()
         if item.action_type == "status" then
             ok, err = Api.updateStatus(item.book_id, item.data.status)
             if ok then
-                Config.setLastSyncState(item.book_id, item.data.status, nil)
+                local last_sync = Config.getLastSyncState(item.book_id)
+                Config.setLastSyncState(item.book_id, item.data.status,
+                    last_sync and last_sync.percentage or nil)
             end
         elseif item.action_type == "progress" then
             ok, err = Api.updateProgress(
@@ -136,10 +167,12 @@ end
 
 -- Queue book open event (status: currently-reading)
 function Sync.onBookOpen(book_id)
+    book_id = mappedBookId(book_id)
     -- Don't overwrite "read" status if book was already finished
     local last_sync = Config.getLastSyncState(book_id)
     if last_sync and (last_sync.status == "read" or last_sync.status == "finished") then
         logger.info("StoryGraph: Book already finished, skipping status update")
+        Sync.processQueue()
         return
     end
 
@@ -155,6 +188,15 @@ end
 
 -- Queue book close event (status + progress)
 function Sync.onBookClose(book_id, percentage, page_count)
+    book_id = mappedBookId(book_id)
+    -- Don't downgrade a book that was already finished
+    local last_sync = Config.getLastSyncState(book_id)
+    if last_sync and (last_sync.status == "read" or last_sync.status == "finished") then
+        logger.info("StoryGraph: Book already finished, skipping close updates")
+        Sync.processQueue()
+        return
+    end
+
     -- Determine status based on threshold
     local status = "currently-reading"
     if percentage >= FINISHED_THRESHOLD then
@@ -169,7 +211,6 @@ function Sync.onBookClose(book_id, percentage, page_count)
     end
 
     -- Queue progress update
-    local last_sync = Config.getLastSyncState(book_id)
     local last_percentage = last_sync and last_sync.percentage or 0
 
     local progress_data = {

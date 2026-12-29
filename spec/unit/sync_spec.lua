@@ -1,22 +1,39 @@
 require("spec_helper")
 
 describe("Sync", function()
-    local Sync, Config
+    local Sync, Config, mock_api
 
     before_each(function()
         local helper = require("spec_helper")
         helper.reset()
 
         -- Mock api to avoid HTTP calls
-        local mock_api = {
-            login = function() return true end,
-            updateStatus = function() return true end,
-            updateProgress = function() return true end,
+        mock_api = {
+            calls = {},
+            login = function()
+                table.insert(mock_api.calls, { type = "login" })
+                return true
+            end,
+            updateStatus = function(book_id, status)
+                table.insert(mock_api.calls, { type = "status", book_id = book_id, status = status })
+                return true
+            end,
+            updateProgress = function(book_id, pct, pages, last_pct)
+                table.insert(mock_api.calls, {
+                    type = "progress",
+                    book_id = book_id,
+                    percentage = pct,
+                    page_count = pages,
+                    last_percentage = last_pct,
+                })
+                return true
+            end,
             searchByISBN = function() return {} end,
         }
         package.preload["api"] = function() return mock_api end
 
         Config = require("config")
+        Config.setSessionCookies({ _storygraph_session = "test_session" })
         Sync = require("sync")
     end)
 
@@ -239,6 +256,145 @@ describe("Sync", function()
             Sync.clearQueue()
             local queue = require("luasettings").open():readSetting("storygraph_queue", {})
             assert.are.equal(0, #queue)
+        end)
+    end)
+
+    describe("stays-read invariant on close", function()
+        it("does not downgrade a finished book when closed at low percentage", function()
+            Config.setLastSyncState("book-done", "read", 100)
+            Sync.onBookClose("book-done", 20, 300)
+
+            local state = Config.getLastSyncState("book-done")
+            assert.are.equal("read", state.status)
+            assert.are.equal(100, state.percentage)
+            assert.are.equal(0, #Sync.getQueue())
+            assert.are.equal(0, #mock_api.calls)
+        end)
+
+        it("still retries queued actions for other books when closing finished book", function()
+            Config.setLastSyncState("book-done", "read", 100)
+            Sync.queueAction("other-book", "status", { status = "currently-reading" })
+            mock_api.calls = {}
+
+            Sync.onBookClose("book-done", 20, 300)
+
+            assert.are.equal(1, #mock_api.calls)
+            assert.are.equal("status", mock_api.calls[1].type)
+            assert.are.equal("other-book", mock_api.calls[1].book_id)
+        end)
+
+        it("retries queued actions when opening finished book", function()
+            Config.setLastSyncState("book-done", "finished", 100)
+            Sync.queueAction("other-book", "status", { status = "read" })
+            mock_api.calls = {}
+
+            Sync.onBookOpen("book-done")
+
+            assert.are.equal(1, #mock_api.calls)
+            assert.are.equal("other-book", mock_api.calls[1].book_id)
+        end)
+    end)
+
+    describe("mapped book IDs", function()
+        it("uses persisted mapping when queueing actions", function()
+            Config.setBookMapping("isbn:9780141439518", "uuid-1")
+            Sync.queueAction("isbn:9780141439518", "status", { status = "read" })
+            local queue = Sync.getQueue()
+            assert.are.equal(1, #queue)
+            assert.are.equal("uuid-1", queue[1].book_id)
+        end)
+
+        it("remaps legacy local IDs and collapses duplicate actions", function()
+            Sync.queueAction("isbn:9780141439518", "status", { status = "currently-reading" })
+            Config.setBookMapping("isbn:9780141439518", "uuid-1")
+            Sync.queueAction("uuid-1", "status", { status = "read" })
+            Sync.queueAction("isbn:9780141439518", "progress", {
+                percentage = 50,
+                page_count = 300,
+                last_percentage = 10,
+            })
+            mock_api.calls = {}
+
+            assert.is_true(Sync.processQueue())
+
+            assert.are.equal(2, #mock_api.calls)
+            assert.are.equal("status", mock_api.calls[1].type)
+            assert.are.equal("uuid-1", mock_api.calls[1].book_id)
+            assert.are.equal("read", mock_api.calls[1].status)
+            assert.are.equal("progress", mock_api.calls[2].type)
+            assert.are.equal("uuid-1", mock_api.calls[2].book_id)
+            assert.are.equal(50, mock_api.calls[2].percentage)
+            assert.are.equal(0, #Sync.getQueue())
+        end)
+
+        it("uses mapped state for skip checks", function()
+            Config.setBookMapping("isbn:123", "uuid-1")
+            Config.setLastSyncState("uuid-1", "read", 100)
+            assert.is_true(Sync.shouldSkip("isbn:123", "status", { status = "read" }))
+            assert.is_true(Sync.shouldSkip("isbn:123", "progress", { percentage = 100 }))
+        end)
+    end)
+
+    describe("state updates after sync", function()
+        it("preserves previous percentage when only status is synced", function()
+            Config.setLastSyncState("book1", "currently-reading", 40)
+            Sync.queueAction("book1", "status", { status = "read" })
+
+            assert.is_true(Sync.processQueue())
+
+            local state = Config.getLastSyncState("book1")
+            assert.are.equal("read", state.status)
+            assert.are.equal(40, state.percentage)
+        end)
+
+        it("retains failed action while removing succeeded action", function()
+            local first = true
+            mock_api.updateStatus = function(book_id, status)
+                table.insert(mock_api.calls, { type = "status", book_id = book_id, status = status })
+                if book_id == "book-a" and first then
+                    first = false
+                    return false, "network error"
+                end
+                return true
+            end
+            Sync.queueAction("book-a", "status", { status = "read" })
+            Sync.queueAction("book-b", "status", { status = "currently-reading" })
+
+            local ok, err = Sync.processQueue()
+
+            assert.is_false(ok)
+            assert.are.equal("network error", err)
+            local queue = Sync.getQueue()
+            assert.are.equal(1, #queue)
+            assert.are.equal("book-a", queue[1].book_id)
+            assert.are.equal("currently-reading", Config.getLastSyncState("book-b").status)
+            assert.is_nil(Config.getLastSyncState("book-a"))
+        end)
+
+        it("does not login or call API for empty queue", function()
+            mock_api.calls = {}
+            assert.is_true(Sync.processQueue())
+            assert.are.equal(0, #mock_api.calls)
+        end)
+
+        it("keeps queue intact when login fails", function()
+            Config.clearSession()
+            package.loaded["api"] = nil
+            package.preload["api"] = function()
+                return {
+                    login = function() return false, "No credentials configured" end,
+                    updateStatus = function() error("must not upload") end,
+                    updateProgress = function() error("must not upload") end,
+                }
+            end
+            package.loaded["sync"] = nil
+            Sync = require("sync")
+
+            Sync.queueAction("book1", "status", { status = "read" })
+            local ok, err = Sync.processQueue()
+            assert.is_false(ok)
+            assert.are.equal("No credentials configured", err)
+            assert.are.equal(1, #Sync.getQueue())
         end)
     end)
 end)
